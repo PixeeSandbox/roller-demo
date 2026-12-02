@@ -1,5 +1,7 @@
 package org.apache.roller.weblogger.ui.core.filters;
 
+import org.apache.roller.planet.business.fetcher.FetcherException;
+import org.apache.roller.planet.business.fetcher.RomeFeedFetcher;
 import org.apache.roller.weblogger.config.WebloggerConfig;
 import org.apache.roller.weblogger.pojos.User;
 import org.apache.roller.weblogger.ui.core.RollerSession;
@@ -162,6 +164,12 @@ public class ValidateSaltFilterTest {
             verify(saltCache, never()).get(anyString());
             verify(saltCache, never()).remove(anyString());
         }
+    }
+
+    @Test
+    public void testFeedFetcherRejectsUnapprovedLoopbackHost() {
+        assertThrows(FetcherException.class,
+                () -> new RomeFeedFetcher().fetchSubscription("http://127.0.0.1/"));
     }
 
     private static class TestUser extends User {
