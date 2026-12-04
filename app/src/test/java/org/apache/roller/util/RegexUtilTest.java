@@ -18,9 +18,12 @@
 
 package org.apache.roller.util;
 
+import org.apache.roller.planet.business.fetcher.FetcherException;
+import org.apache.roller.planet.business.fetcher.RomeFeedFetcher;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * Test regex utils.
@@ -55,6 +58,13 @@ public class RegexUtilTest  {
         String result = RegexUtil.encodeEmail(test);
         //System.out.println(result);
         assertEquals(expect, result);
+    }
+
+    @Test
+    public void testFeedFetcherRejectsLoopbackBeforeRequest() {
+        RomeFeedFetcher fetcher = new RomeFeedFetcher();
+        assertThrows(FetcherException.class,
+                () -> fetcher.fetchSubscription("http://127.0.0.1:1/feed"));
     }
 
 }

@@ -28,15 +28,29 @@ import com.rometools.rome.io.SyndFeedInput;
 import com.rometools.rome.io.XmlReader;
 
 import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.IDN;
+import java.net.InetAddress;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
+import java.net.URISyntaxException;
+import java.net.UnknownHostException;
 import java.sql.Timestamp;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
+import org.apache.hc.client5.http.DnsResolver;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpResponse;
+import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.client5.http.config.ConnectionConfig;
+import org.apache.hc.core5.util.Timeout;
+import org.apache.roller.weblogger.config.WebloggerConfig;
 import org.apache.commons.text.StringEscapeUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.logging.Log;
@@ -44,27 +58,15 @@ import org.apache.commons.logging.LogFactory;
 import org.apache.roller.planet.pojos.SubscriptionEntry;
 import org.apache.roller.planet.pojos.Subscription;
 
-import static java.net.http.HttpResponse.BodyHandlers.ofInputStream;
-
 
 /**
- * A FeedFetcher based on Apache ROME and {@link java.net.http.HttpClient}.
+ * A FeedFetcher based on Apache ROME and Apache HttpClient.
  */
 public class RomeFeedFetcher implements FeedFetcher {
     
     private static final Log log = LogFactory.getLog(RomeFeedFetcher.class);
     
-    // mutable, copy() first
-    private static final HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
-                                .timeout(Duration.ofSeconds(3))
-                                .header("User-Agent", "RollerPlanetAggregator");
-    
-    private final HttpClient client;
-    
     public RomeFeedFetcher() {
-        // immutable + thread safe, prefers HTTP/2, no redirects
-        this.client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(3)).build();
     }
     
     /**
@@ -226,13 +228,132 @@ public class RomeFeedFetcher implements FeedFetcher {
     }
     
     private SyndFeed fetchFeed(String url) throws IOException, InterruptedException, FeedException {
-        
-        HttpRequest request = requestBuilder.copy().uri(URI.create(url)).build();
-        
-        try(XmlReader reader = new XmlReader(client.send(request, ofInputStream()).body())) {
-            return new SyndFeedInput().build(reader);
+        URI uri;
+        try {
+            uri = new URI(url).normalize();
+        } catch (URISyntaxException ex) {
+            throw new IOException("Invalid feed URL", ex);
         }
-       
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        if (!uri.isAbsolute() || scheme == null ||
+                !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https")) ||
+                host == null || host.isBlank() || host.indexOf(':') >= 0 || uri.getRawUserInfo() != null) {
+            throw new IOException("Invalid feed URL");
+        }
+
+        String normalizedHost;
+        try {
+            normalizedHost = normalizeHostname(host);
+        } catch (IllegalArgumentException ex) {
+            throw new IOException("Invalid feed hostname", ex);
+        }
+        String allowedHosts = WebloggerConfig.getProperty("planet.aggregator.allowedFeedHosts");
+        if (allowedHosts == null || allowedHosts.isBlank() || !isAllowedHost(normalizedHost, allowedHosts)) {
+            throw new IOException("Feed hostname is not allowed");
+        }
+
+        DnsResolver dnsResolver = new DnsResolver() {
+            private InetAddress[] resolvedAddresses;
+
+            @Override
+            public InetAddress[] resolve(String requestedHost) throws UnknownHostException {
+                try {
+                    if (!normalizedHost.equals(normalizeHostname(requestedHost))) {
+                        throw new UnknownHostException("Unexpected feed hostname");
+                    }
+                } catch (IllegalArgumentException ex) {
+                    throw new UnknownHostException("Unexpected feed hostname");
+                }
+                if (resolvedAddresses == null) {
+                    resolvedAddresses = InetAddress.getAllByName(normalizedHost);
+                    if (resolvedAddresses.length == 0) {
+                        throw new UnknownHostException("Feed hostname has no addresses");
+                    }
+                    for (InetAddress address : resolvedAddresses) {
+                        if (!isPublicAddress(address)) {
+                            throw new UnknownHostException("Feed hostname resolves to a non-public address");
+                        }
+                    }
+                }
+                return resolvedAddresses.clone();
+            }
+
+            @Override
+            public String resolveCanonicalHostname(String requestedHost) throws UnknownHostException {
+                resolve(requestedHost);
+                return normalizedHost;
+            }
+        };
+        dnsResolver.resolve(normalizedHost);
+        RequestConfig requestConfig = RequestConfig.custom()
+                .setConnectionRequestTimeout(Timeout.ofSeconds(3))
+                .setResponseTimeout(Timeout.ofSeconds(3))
+                .setRedirectsEnabled(false)
+                .build();
+        try (CloseableHttpClient client = HttpClients.custom()
+                .setConnectionManager(PoolingHttpClientConnectionManagerBuilder.create()
+                        .setDnsResolver(dnsResolver)
+                        .setConnectionConfig(ConnectionConfig.custom()
+                                .setConnectTimeout(Timeout.ofSeconds(3)).build())
+                        .build())
+                .setDefaultRequestConfig(requestConfig)
+                .disableRedirectHandling()
+                .build()) {
+            HttpGet request = new HttpGet(uri);
+            request.setHeader("User-Agent", "RollerPlanetAggregator");
+            try (CloseableHttpResponse response = client.execute(request);
+                 XmlReader reader = new XmlReader(response.getEntity().getContent())) {
+                return new SyndFeedInput().build(reader);
+            }
+        }
+    }
+
+    private static String normalizeHostname(String hostname) {
+        String normalized = hostname.toLowerCase(Locale.ROOT);
+        if (normalized.endsWith(".")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        return normalized.indexOf(':') >= 0 ? normalized : IDN.toASCII(normalized, IDN.USE_STD3_ASCII_RULES);
+    }
+
+    private static boolean isAllowedHost(String host, String allowedHosts) {
+        for (String allowedHost : allowedHosts.split(",")) {
+            try {
+                if (host.equals(normalizeHostname(allowedHost.trim()))) {
+                    return true;
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Invalid configured entries cannot authorize a hostname.
+            }
+        }
+        return false;
+    }
+
+    private static boolean isPublicAddress(InetAddress address) {
+        if (address.isAnyLocalAddress() || address.isLoopbackAddress() || address.isLinkLocalAddress() ||
+                address.isSiteLocalAddress() || address.isMulticastAddress()) {
+            return false;
+        }
+        byte[] bytes = address.getAddress();
+        if (address instanceof Inet4Address) {
+            int first = bytes[0] & 0xff;
+            int second = bytes[1] & 0xff;
+            int third = bytes[2] & 0xff;
+            return first != 0 && first < 224 && !(first == 100 && second >= 64 && second <= 127) &&
+                    !(first == 192 && ((second == 0 && (third == 0 || third == 2)) || second == 168 ||
+                            (second == 88 && third == 99))) &&
+                    !(first == 198 && (second == 18 || second == 19 || (second == 51 && third == 100))) &&
+                    !(first == 203 && second == 0 && third == 113);
+        }
+        if (address instanceof Inet6Address) {
+            return (bytes[0] & 0xe0) == 0x20 &&
+                    !(bytes[0] == 0x20 && bytes[1] == 0x01 &&
+                            (bytes[2] == 0x00 || bytes[2] == 0x01 || bytes[2] == 0x0d)) &&
+                    !(bytes[0] == 0x20 && bytes[1] == 0x02) &&
+                    !(bytes[0] == 0x3f && bytes[1] == (byte) 0xff && (bytes[2] & 0xf0) == 0x00);
+        }
+        return false;
     }
     
 }
