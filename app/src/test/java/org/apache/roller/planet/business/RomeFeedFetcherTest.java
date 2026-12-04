@@ -20,6 +20,7 @@ import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.apache.roller.planet.business.fetcher.FeedFetcher;
 import org.apache.roller.planet.business.fetcher.FetcherException;
+import org.apache.roller.planet.business.fetcher.RomeFeedFetcher;
 import org.apache.roller.planet.pojos.Subscription;
 import org.apache.roller.weblogger.TestUtils;
 import org.apache.roller.weblogger.business.WebloggerFactory;
@@ -69,6 +70,12 @@ public class RomeFeedFetcherTest  {
         }
     }
 
+
+    @Test
+    public void testFetchFeedRejectsLocalhostResolution() {
+        RomeFeedFetcher fetcher = new RomeFeedFetcher();
+        assertThrows(FetcherException.class, () -> fetcher.fetchSubscription("http://localhost/"));
+    }
 
     @Test
     public void testFetchFeedConditionally() throws FetcherException {
