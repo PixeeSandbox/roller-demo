@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Disabled;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class IPBanListTest {
@@ -97,6 +98,14 @@ class IPBanListTest {
             Thread.sleep(500);
         } catch (InterruptedException ignored) {}
         assertTrue(ipBanList.isBanned("10.0.0.1"));
+    }
+
+    @Test
+    void testLookupResourceRejectsLoopbackHost() {
+        MediacastException exception = assertThrows(MediacastException.class,
+                () -> MediacastUtil.lookupResource("http://127.0.0.1/"));
+
+        assertEquals(MediacastUtil.BAD_URL, exception.getErrorCode());
     }
 
     private void writeIpBanList(String ipAddress) {
