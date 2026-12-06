@@ -20,9 +20,15 @@ package org.apache.roller.weblogger.util;
 
 import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
+import org.apache.roller.weblogger.config.WebloggerConfig;
 
 
 /**
@@ -52,9 +58,38 @@ public final class MediacastUtil {
             return null;
         }
         
+        URI uri;
+        URL validatedUrl;
+        try {
+            uri = new URL(url).toURI();
+            validatedUrl = uri.toURL();
+        } catch (MalformedURLException | URISyntaxException e) {
+            LOG.debug("Malformed MediaCast url: " + url);
+            throw new MediacastException(BAD_URL, "weblogEdit.mediaCastUrlMalformed", e);
+        }
+
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        // TODO(developer): Set mediacast.allowedHosts in Roller configuration to approved hostnames.
+        String allowedHostsProperty = WebloggerConfig.getProperty("mediacast.allowedHosts");
+        Set<String> allowedHosts = new HashSet<>();
+        if (allowedHostsProperty != null && !allowedHostsProperty.isBlank()) {
+            for (String allowedHost : allowedHostsProperty.split(",")) {
+                if (!allowedHost.isBlank()) {
+                    allowedHosts.add(normalizeHost(allowedHost));
+                }
+            }
+        }
+        if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
+                || host == null || uri.getRawUserInfo() != null || allowedHosts.isEmpty()
+                || !allowedHosts.contains(normalizeHost(host))) {
+            throw new MediacastException(BAD_URL, "weblogEdit.mediaCastUrlMalformed");
+        }
+
         MediacastResource resource = null;
         try {
-            HttpURLConnection con = (HttpURLConnection) new URL(url).openConnection();
+            HttpURLConnection con = (HttpURLConnection) validatedUrl.openConnection();
+            con.setInstanceFollowRedirects(false);
             con.setRequestMethod("HEAD");
             int response = con.getResponseCode();
             String message = con.getResponseMessage();
@@ -83,6 +118,14 @@ public final class MediacastUtil {
             throw new MediacastException(CHECK_FAILED, "weblogEdit.mediaCastFailedFetchingInfo", e);
         }      
         return resource;
+    }
+
+    private static String normalizeHost(String host) {
+        String normalizedHost = host.trim().toLowerCase(Locale.ROOT);
+        if (normalizedHost.endsWith(".")) {
+            normalizedHost = normalizedHost.substring(0, normalizedHost.length() - 1);
+        }
+        return normalizedHost;
     }
     
 }
