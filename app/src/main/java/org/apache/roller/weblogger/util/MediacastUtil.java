@@ -18,9 +18,17 @@
 
 package org.apache.roller.weblogger.util;
 
+import java.io.IOException;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.MalformedURLException;
+import java.net.Socket;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocketFactory;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 
@@ -54,7 +62,57 @@ public final class MediacastUtil {
         
         MediacastResource resource = null;
         try {
-            HttpURLConnection con = (HttpURLConnection) new URL(url).openConnection();
+            URL target = new URL(url);
+            URI targetUri;
+            try {
+                targetUri = target.toURI();
+            } catch (URISyntaxException e) {
+                throw malformedUrl(e);
+            }
+            String scheme = targetUri.getScheme();
+            String host = targetUri.getHost();
+            int port = targetUri.getPort();
+            if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
+                    || host == null || host.isBlank() || targetUri.getRawUserInfo() != null
+                    || port == 0 || port > 65535) {
+                throw malformedUrl(null);
+            }
+
+            InetAddress[] addresses;
+            try {
+                addresses = InetAddress.getAllByName(host);
+            } catch (IOException e) {
+                throw malformedUrl(e);
+            }
+            if (addresses.length == 0) {
+                throw malformedUrl(null);
+            }
+            for (InetAddress address : addresses) {
+                if (!isPublicAddress(address)) {
+                    throw malformedUrl(null);
+                }
+            }
+
+            InetAddress destination = addresses[0];
+            URI pinnedUri;
+            try {
+                pinnedUri = new URI(scheme, null, destination.getHostAddress(), port,
+                        targetUri.getPath(), targetUri.getQuery(), null);
+            } catch (URISyntaxException e) {
+                throw malformedUrl(e);
+            }
+            HttpURLConnection con = (HttpURLConnection) pinnedUri.toURL().openConnection();
+            con.setInstanceFollowRedirects(false);
+            String hostHeader = (host.indexOf(':') >= 0 ? "[" + host + "]" : host)
+                    + (port == -1 ? "" : ":" + port);
+            con.setRequestProperty("Host", hostHeader);
+            if (scheme.equalsIgnoreCase("https")) {
+                HttpsURLConnection httpsCon = (HttpsURLConnection) con;
+                httpsCon.setSSLSocketFactory(
+                        new PinnedSSLSocketFactory(HttpsURLConnection.getDefaultSSLSocketFactory(), host, destination));
+                httpsCon.setHostnameVerifier((ignored, session) ->
+                        HttpsURLConnection.getDefaultHostnameVerifier().verify(host, session));
+            }
             con.setRequestMethod("HEAD");
             int response = con.getResponseCode();
             String message = con.getResponseMessage();
@@ -83,6 +141,108 @@ public final class MediacastUtil {
             throw new MediacastException(CHECK_FAILED, "weblogEdit.mediaCastFailedFetchingInfo", e);
         }      
         return resource;
+    }
+
+    private static MalformedURLException malformedUrl(Throwable cause) {
+        MalformedURLException exception = new MalformedURLException("Invalid MediaCast URL");
+        if (cause != null) {
+            exception.initCause(cause);
+        }
+        return exception;
+    }
+
+    private static boolean isPublicAddress(InetAddress address) {
+        if (address.isAnyLocalAddress() || address.isLoopbackAddress() || address.isLinkLocalAddress()
+                || address.isSiteLocalAddress() || address.isMulticastAddress()) {
+            return false;
+        }
+
+        byte[] bytes = address.getAddress();
+        if (bytes.length == 4) {
+            long value = ((bytes[0] & 0xffL) << 24) | ((bytes[1] & 0xffL) << 16)
+                    | ((bytes[2] & 0xffL) << 8) | (bytes[3] & 0xffL);
+            return !inIpv4Range(value, 0x00000000L, 8)
+                    && !inIpv4Range(value, 0x64400000L, 10)
+                    && !inIpv4Range(value, 0x7f000000L, 8)
+                    && !inIpv4Range(value, 0xa9fe0000L, 16)
+                    && !inIpv4Range(value, 0xc0000000L, 24)
+                    && !inIpv4Range(value, 0xc0000200L, 24)
+                    && !inIpv4Range(value, 0xc0586300L, 24)
+                    && !inIpv4Range(value, 0xc0a80000L, 16)
+                    && !inIpv4Range(value, 0xc6120000L, 15)
+                    && !inIpv4Range(value, 0xc6336400L, 24)
+                    && !inIpv4Range(value, 0xcb007100L, 24)
+                    && !inIpv4Range(value, 0xe0000000L, 4)
+                    && !inIpv4Range(value, 0xf0000000L, 4);
+        }
+
+        if (bytes.length == 16) {
+            boolean globalUnicast = (bytes[0] & 0xe0) == 0x20;
+            boolean specialPurpose = (bytes[0] & 0xff) == 0x20
+                    && ((bytes[1] & 0xff) == 0x01 && (bytes[2] & 0xfe) == 0x00
+                    || (bytes[1] & 0xff) == 0x02);
+            return globalUnicast && !specialPurpose;
+        }
+        return false;
+    }
+
+    private static boolean inIpv4Range(long address, long rangeStart, int prefixLength) {
+        long mask = 0xffffffffL << (32 - prefixLength) & 0xffffffffL;
+        return (address & mask) == (rangeStart & mask);
+    }
+
+    private static final class PinnedSSLSocketFactory extends SSLSocketFactory {
+        private final SSLSocketFactory delegate;
+        private final String hostname;
+        private final InetAddress destination;
+
+        private PinnedSSLSocketFactory(SSLSocketFactory delegate, String hostname, InetAddress destination) {
+            this.delegate = delegate;
+            this.hostname = hostname;
+            this.destination = destination;
+        }
+
+        @Override
+        public Socket createSocket(String host, int port) throws IOException {
+            Socket socket = new Socket();
+            socket.connect(new InetSocketAddress(destination, port));
+            return delegate.createSocket(socket, hostname, port, true);
+        }
+
+        @Override
+        public Socket createSocket(Socket socket, String host, int port, boolean autoClose) throws IOException {
+            if (!destination.equals(socket.getInetAddress())) {
+                throw new IOException("Unexpected TLS destination");
+            }
+            return delegate.createSocket(socket, hostname, port, autoClose);
+        }
+
+        @Override
+        public String[] getDefaultCipherSuites() {
+            return delegate.getDefaultCipherSuites();
+        }
+
+        @Override
+        public String[] getSupportedCipherSuites() {
+            return delegate.getSupportedCipherSuites();
+        }
+
+        @Override
+        public Socket createSocket(String host, int port, InetAddress localHost, int localPort)
+                throws IOException {
+            throw new IOException("Unpinned TLS connection method is not supported");
+        }
+
+        @Override
+        public Socket createSocket(InetAddress host, int port) throws IOException {
+            throw new IOException("Unpinned TLS connection method is not supported");
+        }
+
+        @Override
+        public Socket createSocket(InetAddress host, int port, InetAddress localHost, int localPort)
+                throws IOException {
+            throw new IOException("Unpinned TLS connection method is not supported");
+        }
     }
     
 }
