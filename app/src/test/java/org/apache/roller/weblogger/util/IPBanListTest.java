@@ -18,6 +18,8 @@
 
 package org.apache.roller.weblogger.util;
 
+import org.apache.roller.planet.business.fetcher.FetcherException;
+import org.apache.roller.planet.business.fetcher.RomeFeedFetcher;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -33,6 +35,7 @@ import org.junit.jupiter.api.Disabled;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class IPBanListTest {
 
@@ -97,6 +100,13 @@ class IPBanListTest {
             Thread.sleep(500);
         } catch (InterruptedException ignored) {}
         assertTrue(ipBanList.isBanned("10.0.0.1"));
+    }
+
+    @Test
+    @DisplayName("fetchSubscription() rejects an unapproved feed destination")
+    void fetchSubscriptionRejectsUnapprovedDestination() {
+        assertThrows(FetcherException.class,
+                () -> new RomeFeedFetcher().fetchSubscription("http://127.0.0.1/feed"));
     }
 
     private void writeIpBanList(String ipAddress) {

@@ -29,6 +29,7 @@ import com.rometools.rome.io.XmlReader;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.sql.Timestamp;
@@ -37,6 +38,10 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.Arrays;
 import org.apache.commons.text.StringEscapeUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.logging.Log;
@@ -53,6 +58,15 @@ import static java.net.http.HttpResponse.BodyHandlers.ofInputStream;
 public class RomeFeedFetcher implements FeedFetcher {
     
     private static final Log log = LogFactory.getLog(RomeFeedFetcher.class);
+
+    private static final String ALLOWED_FEED_HOSTS_PROPERTY = "roller.feed.allowedHosts";
+    // TODO(developer): Replace rollerweblogger.org with this deployment's legitimate feed hosts, or configure roller.feed.allowedHosts.
+    private static final Set<String> ALLOWED_FEED_HOSTS = Arrays.stream(
+            System.getProperty(ALLOWED_FEED_HOSTS_PROPERTY, "rollerweblogger.org").split(","))
+            .map(String::trim)
+            .filter(host -> !host.isEmpty())
+            .map(host -> host.toLowerCase(Locale.ROOT))
+            .collect(Collectors.toUnmodifiableSet());
     
     // mutable, copy() first
     private static final HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
@@ -225,9 +239,24 @@ public class RomeFeedFetcher implements FeedFetcher {
         return newEntry;
     }
     
-    private SyndFeed fetchFeed(String url) throws IOException, InterruptedException, FeedException {
-        
-        HttpRequest request = requestBuilder.copy().uri(URI.create(url)).build();
+    private SyndFeed fetchFeed(String url) throws IOException, InterruptedException, FeedException, FetcherException {
+
+        URI uri;
+        try {
+            uri = new URI(url);
+        } catch (URISyntaxException ex) {
+            throw new FetcherException("Invalid feed URL", ex);
+        }
+
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
+                || host == null || uri.getUserInfo() != null
+                || !ALLOWED_FEED_HOSTS.contains(host.toLowerCase(Locale.ROOT))) {
+            throw new FetcherException("Feed URL destination is not allowed");
+        }
+
+        HttpRequest request = requestBuilder.copy().uri(uri).build();
         
         try(XmlReader reader = new XmlReader(client.send(request, ofInputStream()).body())) {
             return new SyndFeedInput().build(reader);
