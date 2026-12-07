@@ -28,15 +28,22 @@ import com.rometools.rome.io.SyndFeedInput;
 import com.rometools.rome.io.XmlReader;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
+import java.net.UnknownHostException;
 import java.sql.Timestamp;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
+import org.apache.hc.client5.http.DnsResolver;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.core5.http.config.ConnectionConfig;
+import org.apache.hc.core5.util.Timeout;
 import org.apache.commons.text.StringEscapeUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.logging.Log;
@@ -44,27 +51,29 @@ import org.apache.commons.logging.LogFactory;
 import org.apache.roller.planet.pojos.SubscriptionEntry;
 import org.apache.roller.planet.pojos.Subscription;
 
-import static java.net.http.HttpResponse.BodyHandlers.ofInputStream;
-
-
 /**
- * A FeedFetcher based on Apache ROME and {@link java.net.http.HttpClient}.
+ * A FeedFetcher based on Apache ROME and Apache HttpClient.
  */
 public class RomeFeedFetcher implements FeedFetcher {
     
     private static final Log log = LogFactory.getLog(RomeFeedFetcher.class);
+    private static final String ALLOWED_HOSTS_PROPERTY = "roller.feed.allowedHosts";
     
-    // mutable, copy() first
-    private static final HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
-                                .timeout(Duration.ofSeconds(3))
-                                .header("User-Agent", "RollerPlanetAggregator");
-    
-    private final HttpClient client;
+    private final CloseableHttpClient client;
     
     public RomeFeedFetcher() {
-        // immutable + thread safe, prefers HTTP/2, no redirects
-        this.client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(3)).build();
+        DnsResolver dnsResolver = RomeFeedFetcher::resolveHost;
+        this.client = HttpClients.custom()
+                .setConnectionManager(PoolingHttpClientConnectionManagerBuilder.create()
+                        .setDnsResolver(dnsResolver)
+                        .setDefaultConnectionConfig(ConnectionConfig.custom()
+                                .setConnectTimeout(Timeout.ofSeconds(3)).build())
+                        .build())
+                .setDefaultRequestConfig(RequestConfig.custom()
+                        .setConnectionRequestTimeout(Timeout.ofSeconds(3))
+                        .setResponseTimeout(Timeout.ofSeconds(3)).build())
+                .disableRedirectHandling()
+                .build();
     }
     
     /**
@@ -91,7 +100,7 @@ public class RomeFeedFetcher implements FeedFetcher {
         SyndFeed feed;
         try {
             feed = fetchFeed(feedURL);
-        } catch (FeedException | IOException | InterruptedException ex) {
+        } catch (FeedException | IOException ex) {
             throw new FetcherException("Error fetching subscription - "+feedURL, ex);
         }
         
@@ -225,14 +234,92 @@ public class RomeFeedFetcher implements FeedFetcher {
         return newEntry;
     }
     
-    private SyndFeed fetchFeed(String url) throws IOException, InterruptedException, FeedException {
-        
-        HttpRequest request = requestBuilder.copy().uri(URI.create(url)).build();
-        
-        try(XmlReader reader = new XmlReader(client.send(request, ofInputStream()).body())) {
+    private SyndFeed fetchFeed(String url) throws IOException, FeedException {
+        URI uri;
+        try {
+            uri = URI.create(url);
+        } catch (IllegalArgumentException ex) {
+            throw new IOException("Invalid feed URL", ex);
+        }
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
+                || host == null || uri.getRawUserInfo() != null || !isAllowedHost(host)) {
+            throw new IOException("Disallowed feed URL");
+        }
+        if (host.indexOf(':') >= 0 || host.matches("[0-9.]+")) {
+            resolveHost(host);
+        }
+
+        HttpGet request = new HttpGet(uri);
+        request.setHeader("User-Agent", "RollerPlanetAggregator");
+        try (var response = client.execute(request);
+             XmlReader reader = new XmlReader(response.getEntity().getContent())) {
             return new SyndFeedInput().build(reader);
         }
-       
+    }
+
+    private static boolean isAllowedHost(String host) {
+        String allowedHosts = System.getProperty(ALLOWED_HOSTS_PROPERTY, "");
+        for (String allowedHost : allowedHosts.split(",")) {
+            if (host.equalsIgnoreCase(allowedHost.trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static InetAddress[] resolveHost(String host) throws UnknownHostException {
+        String lookupHost = host;
+        if (lookupHost.startsWith("[") && lookupHost.endsWith("]")) {
+            lookupHost = lookupHost.substring(1, lookupHost.length() - 1);
+        }
+        InetAddress[] addresses = InetAddress.getAllByName(lookupHost);
+        if (addresses.length == 0) {
+            throw new UnknownHostException("No addresses resolved for " + host);
+        }
+        for (InetAddress address : addresses) {
+            if (isProhibitedAddress(address)) {
+                throw new UnknownHostException("Disallowed address resolved for " + host);
+            }
+        }
+        return addresses;
+    }
+
+    private static boolean isProhibitedAddress(InetAddress address) {
+        if (address.isAnyLocalAddress() || address.isLoopbackAddress() || address.isLinkLocalAddress()
+                || address.isSiteLocalAddress() || address.isMulticastAddress()) {
+            return true;
+        }
+
+        byte[] bytes = address.getAddress();
+        if (bytes.length == 4) {
+            int first = bytes[0] & 0xff;
+            int second = bytes[1] & 0xff;
+            int third = bytes[2] & 0xff;
+            return first == 0 || first == 10 || first == 127 || first >= 224
+                    || (first == 100 && second >= 64 && second <= 127)
+                    || (first == 169 && second == 254)
+                    || (first == 172 && second >= 16 && second <= 31)
+                    || (first == 192 && second == 0)
+                    || (first == 192 && second == 2)
+                    || (first == 192 && second == 88 && third == 99)
+                    || (first == 192 && second == 168)
+                    || (first == 198 && (second == 18 || second == 19))
+                    || (first == 198 && second == 51 && third == 100)
+                    || (first == 203 && second == 0 && third == 113);
+        }
+
+        int first = bytes[0] & 0xff;
+        int second = bytes[1] & 0xff;
+        int third = bytes[2] & 0xff;
+        return (first & 0xe0) != 0x20
+                || (first == 0x20 && second == 0x01
+                        && (third == 0x00 || third == 0x02 || third == 0x10))
+                || (first == 0x20 && second == 0x01 && (bytes[3] & 0xff) == 0x0d
+                        && (bytes[4] & 0xff) == 0xb8)
+                || (first == 0x20 && second == 0x02)
+                || (first == 0x3f && (second & 0xf0) == 0xf0);
     }
     
 }

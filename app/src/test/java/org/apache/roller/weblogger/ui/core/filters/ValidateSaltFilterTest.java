@@ -1,5 +1,8 @@
 package org.apache.roller.weblogger.ui.core.filters;
 
+import java.net.InetAddress;
+import org.apache.roller.planet.business.fetcher.FetcherException;
+import org.apache.roller.planet.business.fetcher.RomeFeedFetcher;
 import org.apache.roller.weblogger.config.WebloggerConfig;
 import org.apache.roller.weblogger.pojos.User;
 import org.apache.roller.weblogger.ui.core.RollerSession;
@@ -161,6 +164,46 @@ public class ValidateSaltFilterTest {
             verify(chain).doFilter(request, response);
             verify(saltCache, never()).get(anyString());
             verify(saltCache, never()).remove(anyString());
+        }
+    }
+
+    @Test
+    public void testFetchSubscriptionRejectsUnapprovedPublicHost() throws Exception {
+        String previousAllowedHosts = System.getProperty("roller.feed.allowedHosts");
+        System.setProperty("roller.feed.allowedHosts", "");
+        try (MockedStatic<InetAddress> mockedInetAddress = mockStatic(InetAddress.class)) {
+            assertThrows(FetcherException.class, () ->
+                    new RomeFeedFetcher().fetchSubscription("http://attacker.example/feed"));
+            mockedInetAddress.verifyNoInteractions();
+        } finally {
+            if (previousAllowedHosts == null) {
+                System.clearProperty("roller.feed.allowedHosts");
+            } else {
+                System.setProperty("roller.feed.allowedHosts", previousAllowedHosts);
+            }
+        }
+    }
+
+    @Test
+    public void testFetchSubscriptionRejectsMixedPublicAndPrivateDnsAddresses() throws Exception {
+        InetAddress publicAddress = InetAddress.getByAddress(new byte[]{8, 8, 8, 8});
+        InetAddress privateAddress = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+        String previousAllowedHosts = System.getProperty("roller.feed.allowedHosts");
+        System.setProperty("roller.feed.allowedHosts", "mixed-answer.example");
+        try (MockedStatic<InetAddress> mockedInetAddress = mockStatic(InetAddress.class)) {
+            mockedInetAddress.when(() -> InetAddress.getAllByName("mixed-answer.example"))
+                    .thenReturn(new InetAddress[]{publicAddress, privateAddress});
+
+            assertThrows(FetcherException.class, () ->
+                    new RomeFeedFetcher().fetchSubscription("http://mixed-answer.example/feed"));
+
+            mockedInetAddress.verify(() -> InetAddress.getAllByName("mixed-answer.example"));
+        } finally {
+            if (previousAllowedHosts == null) {
+                System.clearProperty("roller.feed.allowedHosts");
+            } else {
+                System.setProperty("roller.feed.allowedHosts", previousAllowedHosts);
+            }
         }
     }
 
