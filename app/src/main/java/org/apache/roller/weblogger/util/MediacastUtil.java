@@ -20,9 +20,12 @@ package org.apache.roller.weblogger.util;
 
 import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
-import java.net.URL;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.util.Locale;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
+import org.apache.roller.weblogger.config.WebloggerConfig;
 
 
 /**
@@ -54,7 +57,32 @@ public final class MediacastUtil {
         
         MediacastResource resource = null;
         try {
-            HttpURLConnection con = (HttpURLConnection) new URL(url).openConnection();
+            URI uri = new URI(url);
+            String scheme = uri.getScheme();
+            String hostname = uri.getHost();
+            if (!uri.isAbsolute() || scheme == null
+                    || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
+                    || hostname == null || uri.getUserInfo() != null) {
+                throw new MalformedURLException("Invalid MediaCast URL");
+            }
+
+            String allowedHosts = WebloggerConfig.getProperty("mediacast.allowed.hosts");
+            String normalizedHostname = hostname.toLowerCase(Locale.ROOT);
+            boolean hostAllowed = false;
+            if (allowedHosts != null && !allowedHosts.isBlank()) {
+                for (String allowedHost : allowedHosts.split(",")) {
+                    if (normalizedHostname.equals(allowedHost.trim().toLowerCase(Locale.ROOT))) {
+                        hostAllowed = true;
+                        break;
+                    }
+                }
+            }
+            if (!hostAllowed) {
+                throw new MalformedURLException("MediaCast host is not allowed");
+            }
+
+            HttpURLConnection con = (HttpURLConnection) uri.toURL().openConnection();
+            con.setInstanceFollowRedirects(false);
             con.setRequestMethod("HEAD");
             int response = con.getResponseCode();
             String message = con.getResponseMessage();
@@ -75,7 +103,7 @@ public final class MediacastUtil {
                 LOG.debug("Valid mediacast resource = " + resource.toString());
                 
             }
-        } catch (MalformedURLException mfue) {
+        } catch (MalformedURLException | URISyntaxException mfue) {
             LOG.debug("Malformed MediaCast url: " + url);
             throw new MediacastException(BAD_URL, "weblogEdit.mediaCastUrlMalformed", mfue);
         } catch (Exception e) {

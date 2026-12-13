@@ -1,8 +1,11 @@
 package org.apache.roller.weblogger.ui.core.filters;
 
+import org.apache.roller.weblogger.config.WebloggerConfig;
 import org.apache.roller.weblogger.pojos.User;
 import org.apache.roller.weblogger.ui.core.RollerSession;
 import org.apache.roller.weblogger.ui.rendering.util.cache.SaltCache;
+import org.apache.roller.weblogger.util.MediacastException;
+import org.apache.roller.weblogger.util.MediacastUtil;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
@@ -13,6 +16,8 @@ import javax.servlet.FilterChain;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.*;
 
 public class LoadSaltFilterTest {
@@ -55,6 +60,19 @@ public class LoadSaltFilterTest {
             verify(request).setAttribute(eq("salt"), anyString());
             verify(saltCache).put(anyString(), eq("userId"));
             verify(chain).doFilter(request, response);
+        }
+    }
+
+    @Test
+    public void testMediacastLookupRejectsUnlistedHost() {
+        try (MockedStatic<WebloggerConfig> mockedWebloggerConfig = mockStatic(WebloggerConfig.class)) {
+            mockedWebloggerConfig.when(() -> WebloggerConfig.getProperty("mediacast.allowed.hosts"))
+                    .thenReturn("trusted.example.com");
+
+            MediacastException exception = assertThrows(MediacastException.class,
+                    () -> MediacastUtil.lookupResource("http://169.254.169.254/latest/meta-data/"));
+
+            assertEquals(MediacastUtil.BAD_URL, exception.getErrorCode());
         }
     }
 
