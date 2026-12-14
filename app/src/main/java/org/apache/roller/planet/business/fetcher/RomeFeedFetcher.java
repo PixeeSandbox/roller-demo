@@ -37,6 +37,7 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
+import java.util.Set;
 import org.apache.commons.text.StringEscapeUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.logging.Log;
@@ -53,6 +54,9 @@ import static java.net.http.HttpResponse.BodyHandlers.ofInputStream;
 public class RomeFeedFetcher implements FeedFetcher {
     
     private static final Log log = LogFactory.getLog(RomeFeedFetcher.class);
+    
+    // TODO(developer): Replace or extend "rollerweblogger.org" with your legitimate feed hosts
+    private static final Set<String> APPROVED_FEED_HOSTS = Set.of("rollerweblogger.org");
     
     // mutable, copy() first
     private static final HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
@@ -227,7 +231,25 @@ public class RomeFeedFetcher implements FeedFetcher {
     
     private SyndFeed fetchFeed(String url) throws IOException, InterruptedException, FeedException {
         
-        HttpRequest request = requestBuilder.copy().uri(URI.create(url)).build();
+        URI feedUri;
+        try {
+            feedUri = URI.create(url);
+        } catch (IllegalArgumentException ex) {
+            throw new IOException("Invalid feed URL", ex);
+        }
+        String scheme = feedUri.getScheme();
+        String host = feedUri.getHost();
+        boolean standardPort = feedUri.getPort() == -1
+                || ("http".equalsIgnoreCase(scheme) && feedUri.getPort() == 80)
+                || ("https".equalsIgnoreCase(scheme) && feedUri.getPort() == 443);
+        boolean approvedHost = host != null && APPROVED_FEED_HOSTS.stream()
+                .anyMatch(approved -> approved.equalsIgnoreCase(host));
+        if ((!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
+                || !approvedHost || !standardPort || feedUri.getUserInfo() != null) {
+            throw new IOException("Unapproved feed URL");
+        }
+
+        HttpRequest request = requestBuilder.copy().uri(feedUri).build();
         
         try(XmlReader reader = new XmlReader(client.send(request, ofInputStream()).body())) {
             return new SyndFeedInput().build(reader);
