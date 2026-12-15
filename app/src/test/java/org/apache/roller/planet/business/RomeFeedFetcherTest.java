@@ -20,6 +20,7 @@ import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.apache.roller.planet.business.fetcher.FeedFetcher;
 import org.apache.roller.planet.business.fetcher.FetcherException;
+import org.apache.roller.planet.business.fetcher.RomeFeedFetcher;
 import org.apache.roller.planet.pojos.Subscription;
 import org.apache.roller.weblogger.TestUtils;
 import org.apache.roller.weblogger.business.WebloggerFactory;
@@ -27,6 +28,14 @@ import org.junit.jupiter.api.AfterEach;
 import static org.junit.jupiter.api.Assertions.*;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import org.apache.hc.client5.http.DnsResolver;
 
 
 /**
@@ -94,5 +103,75 @@ public class RomeFeedFetcherTest  {
             throw ex;
         }
     }
-    
+
+    @Test
+    public void testDestinationPolicyRejectsSpecialUseAddresses() throws Exception {
+        String[] blockedIpv4 = {"0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1",
+                "169.254.1.1", "172.16.0.1", "192.0.0.1", "192.0.2.1", "192.88.99.1",
+                "192.168.0.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+                "224.0.0.1", "240.0.0.1"};
+        for (String address : blockedIpv4) {
+            assertFalse(isPublicAddress(InetAddress.getByName(address)), address);
+        }
+
+        String[] blockedIpv6 = {"::", "::1", "fe80::1", "fc00::1", "ff02::1",
+                "2001:db8::1", "2001:2::1", "2001:10::1", "2001:20::1", "2002::1", "3fff::1"};
+        for (String address : blockedIpv6) {
+            assertFalse(isPublicAddress(InetAddress.getByName(address)), address);
+        }
+
+        byte[] mappedLoopback = new byte[16];
+        mappedLoopback[10] = (byte) 0xff;
+        mappedLoopback[11] = (byte) 0xff;
+        mappedLoopback[12] = 127;
+        mappedLoopback[15] = 1;
+        assertFalse(isPublicAddress(Inet6Address.getByAddress(null, mappedLoopback, -1)), "IPv4-mapped loopback");
+    }
+
+    @Test
+    public void testMixedDnsAnswersAreRejected() throws Exception {
+        InetAddress[] answers = {InetAddress.getByAddress(new byte[] {8, 8, 8, 8}),
+                InetAddress.getByAddress(new byte[] {127, 0, 0, 1})};
+        InvocationTargetException exception = assertThrows(InvocationTargetException.class,
+                () -> validateAddresses(answers));
+        assertTrue(exception.getCause() instanceof java.io.IOException);
+    }
+
+    @Test
+    public void testPinnedResolverUsesOnlyValidatedDnsAnswers() throws Exception {
+        AtomicInteger dnsLookups = new AtomicInteger();
+        InetAddress[] vettedAnswers = {InetAddress.getByAddress(new byte[] {8, 8, 8, 8})};
+        InetAddress[] reboundAnswers = {InetAddress.getByAddress(new byte[] {127, 0, 0, 1})};
+        Function<String, InetAddress[]> simulatedDns = host ->
+                dnsLookups.getAndIncrement() == 0 ? vettedAnswers : reboundAnswers;
+        InetAddress[] validatedAnswers = simulatedDns.apply("feed.example");
+        validateAddresses(validatedAnswers);
+        DnsResolver resolver = pinnedResolver("feed.example", validatedAnswers);
+
+        InetAddress[] firstResolution = resolver.resolve("feed.example");
+        InetAddress[] reboundResolution = resolver.resolve("feed.example");
+        assertArrayEquals(vettedAnswers, firstResolution);
+        assertArrayEquals(vettedAnswers, reboundResolution);
+        assertFalse(java.util.Arrays.equals(reboundAnswers, reboundResolution));
+        assertEquals(1, dnsLookups.get());
+        assertThrows(java.net.UnknownHostException.class, () -> resolver.resolve("other.example"));
+    }
+
+    private static boolean isPublicAddress(InetAddress address) throws Exception {
+        Method method = RomeFeedFetcher.class.getDeclaredMethod("isPublicAddress", InetAddress.class);
+        method.setAccessible(true);
+        return (boolean) method.invoke(null, address);
+    }
+
+    private static void validateAddresses(InetAddress[] addresses) throws Exception {
+        Method method = RomeFeedFetcher.class.getDeclaredMethod("validateAddresses", InetAddress[].class);
+        method.setAccessible(true);
+        method.invoke(null, (Object) addresses);
+    }
+
+    private static DnsResolver pinnedResolver(String host, InetAddress[] addresses) throws Exception {
+        Method method = RomeFeedFetcher.class.getDeclaredMethod("pinnedResolver", String.class, InetAddress[].class);
+        method.setAccessible(true);
+        return (DnsResolver) method.invoke(null, host, addresses);
+    }
 }
