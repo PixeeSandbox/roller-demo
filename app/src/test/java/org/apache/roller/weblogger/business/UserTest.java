@@ -20,6 +20,7 @@ package org.apache.roller.weblogger.business;
 
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
+import org.apache.roller.planet.business.fetcher.FetcherException;
 import org.apache.roller.weblogger.TestUtils;
 import org.apache.roller.weblogger.config.WebloggerConfig;
 import org.apache.roller.weblogger.pojos.User;
@@ -229,6 +230,12 @@ public class UserTest  {
         // remove test user
         TestUtils.teardownUser(testUser.getUserName());
         TestUtils.endSession(true);
+    }
+
+    @Test
+    public void testFeedFetcherRejectsLoopbackBeforeConnecting() {
+        assertThrows(FetcherException.class, () ->
+                WebloggerFactory.getWeblogger().getFeedFetcher().fetchSubscription("http://127.0.0.1/"));
     }
 
 }

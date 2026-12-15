@@ -28,11 +28,22 @@ import com.rometools.rome.io.SyndFeedInput;
 import com.rometools.rome.io.XmlReader;
 
 import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
+import java.net.UnknownHostException;
 import java.sql.Timestamp;
-import java.time.Duration;
+import java.util.Locale;
+import org.apache.hc.client5.http.DnsResolver;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.core5.util.Timeout;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpResponse;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
@@ -44,28 +55,16 @@ import org.apache.commons.logging.LogFactory;
 import org.apache.roller.planet.pojos.SubscriptionEntry;
 import org.apache.roller.planet.pojos.Subscription;
 
-import static java.net.http.HttpResponse.BodyHandlers.ofInputStream;
 
 
 /**
- * A FeedFetcher based on Apache ROME and {@link java.net.http.HttpClient}.
+ * A FeedFetcher based on Apache ROME and Apache HttpClient.
  */
 public class RomeFeedFetcher implements FeedFetcher {
     
     private static final Log log = LogFactory.getLog(RomeFeedFetcher.class);
     
-    // mutable, copy() first
-    private static final HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
-                                .timeout(Duration.ofSeconds(3))
-                                .header("User-Agent", "RollerPlanetAggregator");
-    
-    private final HttpClient client;
-    
-    public RomeFeedFetcher() {
-        // immutable + thread safe, prefers HTTP/2, no redirects
-        this.client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(3)).build();
-    }
+    private static final int REQUEST_TIMEOUT_SECONDS = 3;
     
     /**
      * @inheritDoc
@@ -91,7 +90,7 @@ public class RomeFeedFetcher implements FeedFetcher {
         SyndFeed feed;
         try {
             feed = fetchFeed(feedURL);
-        } catch (FeedException | IOException | InterruptedException ex) {
+        } catch (FeedException | IOException ex) {
             throw new FetcherException("Error fetching subscription - "+feedURL, ex);
         }
         
@@ -225,14 +224,162 @@ public class RomeFeedFetcher implements FeedFetcher {
         return newEntry;
     }
     
-    private SyndFeed fetchFeed(String url) throws IOException, InterruptedException, FeedException {
-        
-        HttpRequest request = requestBuilder.copy().uri(URI.create(url)).build();
-        
-        try(XmlReader reader = new XmlReader(client.send(request, ofInputStream()).body())) {
-            return new SyndFeedInput().build(reader);
+    private SyndFeed fetchFeed(String url) throws IOException, FeedException {
+        URI uri;
+        try {
+            uri = URI.create(url);
+        } catch (IllegalArgumentException ex) {
+            throw new IOException("Invalid feed URL", ex);
         }
-       
+
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
+                || host == null || host.isEmpty() || uri.getRawUserInfo() != null
+                || (uri.getPort() != -1 && uri.getPort() != 80 && uri.getPort() != 443)) {
+            throw new IOException("Feed URL must have a valid HTTP(S) host and permitted port");
+        }
+        if (host.startsWith("[") && host.endsWith("]")) {
+            host = host.substring(1, host.length() - 1);
+        }
+
+        InetAddress[] addresses = InetAddress.getAllByName(host);
+        validateAddresses(addresses);
+
+        DnsResolver resolver = pinnedResolver(host, addresses);
+        RequestConfig requestConfig = RequestConfig.custom()
+                .setConnectTimeout(Timeout.ofSeconds(REQUEST_TIMEOUT_SECONDS))
+                .setResponseTimeout(Timeout.ofSeconds(REQUEST_TIMEOUT_SECONDS))
+                .build();
+        PoolingHttpClientConnectionManager connectionManager = PoolingHttpClientConnectionManagerBuilder.create()
+                .setDnsResolver(resolver)
+                .build();
+        try (CloseableHttpClient client = HttpClients.custom()
+                .setConnectionManager(connectionManager)
+                .setDefaultRequestConfig(requestConfig)
+                .disableRedirectHandling()
+                .build()) {
+            HttpGet request = new HttpGet(uri);
+            request.setHeader("User-Agent", "RollerPlanetAggregator");
+            try (CloseableHttpResponse response = client.execute(request)) {
+                if (response.getEntity() == null) {
+                    throw new IOException("Feed response has no content");
+                }
+                try (XmlReader reader = new XmlReader(response.getEntity().getContent())) {
+                    return new SyndFeedInput().build(reader);
+                }
+            }
+        }
+    }
+
+    private static void validateAddresses(InetAddress[] addresses) throws IOException {
+        if (addresses.length == 0) {
+            throw new IOException("Feed host resolved to no addresses");
+        }
+        for (InetAddress address : addresses) {
+            if (!isPublicAddress(address)) {
+                throw new IOException("Feed host resolved to a prohibited address");
+            }
+        }
+    }
+
+    private static DnsResolver pinnedResolver(String host, InetAddress[] addresses) {
+        InetAddress[] pinnedAddresses = addresses.clone();
+        String pinnedHost = host.toLowerCase(Locale.ROOT);
+        return new DnsResolver() {
+            @Override
+            public InetAddress[] resolve(String requestedHost) throws UnknownHostException {
+                if (!pinnedHost.equals(requestedHost.toLowerCase(Locale.ROOT))) {
+                    throw new UnknownHostException(requestedHost);
+                }
+                return pinnedAddresses.clone();
+            }
+
+            @Override
+            public String resolveCanonicalHostname(String requestedHost) throws UnknownHostException {
+                if (!pinnedHost.equals(requestedHost.toLowerCase(Locale.ROOT))) {
+                    throw new UnknownHostException(requestedHost);
+                }
+                return pinnedHost;
+            }
+        };
+    }
+
+    private static boolean isPublicAddress(InetAddress address) {
+        byte[] bytes = address.getAddress();
+        if (bytes.length == 4 || address instanceof Inet4Address) {
+            return isPublicIpv4(bytes);
+        }
+        if (!(address instanceof Inet6Address) || bytes.length != 16) {
+            return false;
+        }
+
+        boolean mappedIpv4 = true;
+        for (int i = 0; i < 10; i++) {
+            mappedIpv4 &= bytes[i] == 0;
+        }
+        mappedIpv4 &= (bytes[10] & 0xff) == 0xff && (bytes[11] & 0xff) == 0xff;
+        if (mappedIpv4) {
+            try {
+                return isPublicIpv4(InetAddress.getByAddress(new byte[] {
+                        bytes[12], bytes[13], bytes[14], bytes[15]}).getAddress());
+            } catch (UnknownHostException ex) {
+                return false;
+            }
+        }
+
+        // Only global-unicast IPv6 is eligible; exclude special-purpose assignments.
+        return (bytes[0] & 0xe0) == 0x20
+                && !matchesIpv6(bytes, new byte[] {0x20, 0x01, 0x00, 0x00}, 23)
+                && !matchesIpv6(bytes, new byte[] {0x20, 0x01, 0x00, 0x02, 0x00, 0x00}, 48)
+                && !matchesIpv6(bytes, new byte[] {0x20, 0x01, 0x00, 0x10}, 28)
+                && !matchesIpv6(bytes, new byte[] {0x20, 0x01, 0x00, 0x20}, 28)
+                && !matchesIpv6(bytes, new byte[] {0x20, 0x01, 0x0d, (byte) 0xb8}, 32)
+                && !matchesIpv6(bytes, new byte[] {0x20, 0x02}, 16)
+                && !matchesIpv6(bytes, new byte[] {0x3f, (byte) 0xff}, 20);
+    }
+
+    private static boolean isPublicIpv4(byte[] address) {
+        if (address.length != 4) {
+            return false;
+        }
+        return !(matchesIpv4(address, 0, 8)
+                || matchesIpv4(address, 0x0a000000, 8)
+                || matchesIpv4(address, 0x64400000, 10)
+                || matchesIpv4(address, 0x7f000000, 8)
+                || matchesIpv4(address, 0xa9fe0000, 16)
+                || matchesIpv4(address, 0xac100000, 12)
+                || matchesIpv4(address, 0xc0000000, 24)
+                || matchesIpv4(address, 0xc0000200, 24)
+                || matchesIpv4(address, 0xc0586300, 24)
+                || matchesIpv4(address, 0xc0a80000, 16)
+                || matchesIpv4(address, 0xc6120000, 15)
+                || matchesIpv4(address, 0xc6336400, 24)
+                || matchesIpv4(address, 0xcb007100, 24)
+                || matchesIpv4(address, 0xe0000000, 4)
+                || matchesIpv4(address, 0xf0000000, 4));
+    }
+
+    private static boolean matchesIpv4(byte[] address, int network, int prefixLength) {
+        int value = (address[0] & 0xff) << 24 | (address[1] & 0xff) << 16
+                | (address[2] & 0xff) << 8 | address[3] & 0xff;
+        int mask = prefixLength == 0 ? 0 : -1 << (32 - prefixLength);
+        return (value & mask) == (network & mask);
+    }
+
+    private static boolean matchesIpv6(byte[] address, byte[] network, int prefixLength) {
+        int wholeBytes = prefixLength / 8;
+        for (int i = 0; i < wholeBytes; i++) {
+            if (address[i] != network[i]) {
+                return false;
+            }
+        }
+        int remainingBits = prefixLength % 8;
+        if (remainingBits == 0) {
+            return true;
+        }
+        int mask = 0xff << (8 - remainingBits);
+        return (address[wholeBytes] & mask) == (network[wholeBytes] & mask);
     }
     
 }
