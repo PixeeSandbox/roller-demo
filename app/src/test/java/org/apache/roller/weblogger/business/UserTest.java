@@ -23,13 +23,20 @@ import org.apache.commons.logging.LogFactory;
 import org.apache.roller.weblogger.TestUtils;
 import org.apache.roller.weblogger.config.WebloggerConfig;
 import org.apache.roller.weblogger.pojos.User;
+import org.apache.roller.weblogger.util.MediacastException;
+import org.apache.roller.weblogger.util.MediacastUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.SocketTimeoutException;
 import java.util.List;
+import org.mockito.MockedStatic;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mockStatic;
 
 /**
  * Test User related business operations.
@@ -229,6 +236,30 @@ public class UserTest  {
         // remove test user
         TestUtils.teardownUser(testUser.getUserName());
         TestUtils.endSession(true);
+    }
+
+    @Test
+    public void testMediacastRejectsAllowlistedLoopbackResolution() throws Exception {
+        String host = "mediacast-test.invalid";
+        InetAddress loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+        try (ServerSocket listener = new ServerSocket(0, 1, loopback)) {
+            listener.setSoTimeout(300);
+            int port = listener.getLocalPort();
+            try (MockedStatic<WebloggerConfig> mockedConfig = mockStatic(WebloggerConfig.class);
+                 MockedStatic<InetAddress> mockedDns = mockStatic(InetAddress.class)) {
+                mockedConfig.when(() -> WebloggerConfig.getProperty("mediacast.allowedHosts"))
+                        .thenReturn(host);
+                mockedConfig.when(() -> WebloggerConfig.getProperty("mediacast.allowedPorts"))
+                        .thenReturn(Integer.toString(port));
+                mockedDns.when(() -> InetAddress.getAllByName(host))
+                        .thenReturn(new InetAddress[] {loopback});
+
+                String url = "http://" + host + ":" + port + "/enclosure";
+                assertThrows(MediacastException.class, () -> MediacastUtil.lookupResource(url));
+                assertThrows(SocketTimeoutException.class, listener::accept,
+                        "The rejected lookup must not connect to the loopback listener");
+            }
+        }
     }
 
 }
