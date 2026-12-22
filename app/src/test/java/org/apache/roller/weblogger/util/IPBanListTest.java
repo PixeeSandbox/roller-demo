@@ -18,12 +18,19 @@
 
 package org.apache.roller.weblogger.util;
 
+import org.apache.roller.planet.business.fetcher.FeedFetcher;
+import org.apache.roller.planet.business.fetcher.FetcherException;
+import org.apache.roller.planet.business.fetcher.RomeFeedFetcher;
+import org.apache.hc.client5.http.DnsResolver;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
+import java.util.Set;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,6 +39,7 @@ import org.junit.jupiter.api.Disabled;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class IPBanListTest {
@@ -97,6 +105,26 @@ class IPBanListTest {
             Thread.sleep(500);
         } catch (InterruptedException ignored) {}
         assertTrue(ipBanList.isBanned("10.0.0.1"));
+    }
+
+    @Test
+    @DisplayName("feed fetching rejects loopback destinations before connecting")
+    void feedFetcherRejectsLoopbackDestination() {
+        DnsResolver loopbackResolver = new DnsResolver() {
+            @Override
+            public InetAddress[] resolve(String host) throws UnknownHostException {
+                return new InetAddress[]{InetAddress.getByName("127.0.0.1")};
+            }
+
+            @Override
+            public String resolveCanonicalHostname(String host) {
+                return host;
+            }
+        };
+        FeedFetcher feedFetcher = new RomeFeedFetcher(loopbackResolver, Set.of("rollerweblogger.org"));
+
+        assertThrows(FetcherException.class,
+                () -> feedFetcher.fetchSubscription("http://rollerweblogger.org/feed"));
     }
 
     private void writeIpBanList(String ipAddress) {

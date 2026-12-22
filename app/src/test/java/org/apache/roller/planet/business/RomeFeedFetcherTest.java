@@ -20,7 +20,12 @@ import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.apache.roller.planet.business.fetcher.FeedFetcher;
 import org.apache.roller.planet.business.fetcher.FetcherException;
+import org.apache.roller.planet.business.fetcher.RomeFeedFetcher;
 import org.apache.roller.planet.pojos.Subscription;
+import org.apache.hc.client5.http.DnsResolver;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.roller.weblogger.TestUtils;
 import org.apache.roller.weblogger.business.WebloggerFactory;
 import org.junit.jupiter.api.AfterEach;
@@ -94,5 +99,30 @@ public class RomeFeedFetcherTest  {
             throw ex;
         }
     }
-    
+
+    @Test
+    public void testDnsResolverPinsValidatedAddresses() throws Exception {
+        AtomicInteger lookups = new AtomicInteger();
+        DnsResolver changingResolver = new DnsResolver() {
+            @Override
+            public InetAddress[] resolve(String host) throws UnknownHostException {
+                if (lookups.incrementAndGet() == 1) {
+                    return new InetAddress[]{InetAddress.getByName("8.8.8.8")};
+                }
+                return new InetAddress[]{InetAddress.getByName("127.0.0.1")};
+            }
+
+            @Override
+            public String resolveCanonicalHostname(String host) {
+                return host;
+            }
+        };
+
+        DnsResolver pinnedResolver = RomeFeedFetcher.createValidatedDnsResolver(changingResolver);
+        InetAddress[] pinnedAddresses = pinnedResolver.resolve("rollerweblogger.org");
+
+        assertEquals("8.8.8.8", pinnedAddresses[0].getHostAddress());
+        assertEquals(1, lookups.get());
+    }
+
 }
