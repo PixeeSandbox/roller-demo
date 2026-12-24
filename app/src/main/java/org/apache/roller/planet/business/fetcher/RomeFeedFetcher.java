@@ -28,15 +28,23 @@ import com.rometools.rome.io.SyndFeedInput;
 import com.rometools.rome.io.XmlReader;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
+import java.net.UnknownHostException;
 import java.sql.Timestamp;
-import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
+import org.apache.hc.client5.http.DnsResolver;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpResponse;
+import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.core5.util.Timeout;
 import org.apache.commons.text.StringEscapeUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.logging.Log;
@@ -44,28 +52,16 @@ import org.apache.commons.logging.LogFactory;
 import org.apache.roller.planet.pojos.SubscriptionEntry;
 import org.apache.roller.planet.pojos.Subscription;
 
-import static java.net.http.HttpResponse.BodyHandlers.ofInputStream;
-
-
 /**
- * A FeedFetcher based on Apache ROME and {@link java.net.http.HttpClient}.
+ * A FeedFetcher based on Apache ROME and Apache HttpClient.
  */
 public class RomeFeedFetcher implements FeedFetcher {
     
     private static final Log log = LogFactory.getLog(RomeFeedFetcher.class);
     
-    // mutable, copy() first
-    private static final HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
-                                .timeout(Duration.ofSeconds(3))
-                                .header("User-Agent", "RollerPlanetAggregator");
+    private static final Timeout REQUEST_TIMEOUT = Timeout.ofSeconds(3);
+    private static final String USER_AGENT = "RollerPlanetAggregator";
     
-    private final HttpClient client;
-    
-    public RomeFeedFetcher() {
-        // immutable + thread safe, prefers HTTP/2, no redirects
-        this.client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(3)).build();
-    }
     
     /**
      * @inheritDoc
@@ -91,7 +87,7 @@ public class RomeFeedFetcher implements FeedFetcher {
         SyndFeed feed;
         try {
             feed = fetchFeed(feedURL);
-        } catch (FeedException | IOException | InterruptedException ex) {
+        } catch (FeedException | IOException ex) {
             throw new FetcherException("Error fetching subscription - "+feedURL, ex);
         }
         
@@ -225,14 +221,122 @@ public class RomeFeedFetcher implements FeedFetcher {
         return newEntry;
     }
     
-    private SyndFeed fetchFeed(String url) throws IOException, InterruptedException, FeedException {
-        
-        HttpRequest request = requestBuilder.copy().uri(URI.create(url)).build();
-        
-        try(XmlReader reader = new XmlReader(client.send(request, ofInputStream()).body())) {
+    private SyndFeed fetchFeed(String url) throws IOException, FeedException {
+        URI uri;
+        try {
+            uri = URI.create(url);
+        } catch (IllegalArgumentException ex) {
+            throw new IOException("Invalid feed URL", ex);
+        }
+        String scheme = uri.getScheme();
+        int port = uri.getPort();
+        String host = uri.getHost();
+        if (!uri.isAbsolute() || scheme == null ||
+                !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) ||
+                host == null || host.isEmpty() || port == 0 || port > 65535) {
+            throw new IOException("Feed URL must have a valid HTTP or HTTPS destination");
+        }
+        if (host.startsWith("[") && host.endsWith("]")) {
+            host = host.substring(1, host.length() - 1);
+        }
+
+        InetAddress[] addresses = InetAddress.getAllByName(host);
+        validateDestinationAddresses(addresses);
+        DnsResolver resolver = pinnedDnsResolver(host, addresses);
+        RequestConfig requestConfig = RequestConfig.custom()
+                .setConnectTimeout(REQUEST_TIMEOUT)
+                .setConnectionRequestTimeout(REQUEST_TIMEOUT)
+                .setResponseTimeout(REQUEST_TIMEOUT)
+                .build();
+        HttpGet request = new HttpGet(uri);
+        request.setHeader("User-Agent", USER_AGENT);
+        request.setConfig(requestConfig);
+
+        try (CloseableHttpClient client = HttpClients.custom()
+                .setConnectionManager(PoolingHttpClientConnectionManagerBuilder.create()
+                        .setDnsResolver(resolver).build())
+                .disableRedirectHandling()
+                .build();
+             CloseableHttpResponse response = client.execute(request);
+             XmlReader reader = new XmlReader(response.getEntity().getContent())) {
             return new SyndFeedInput().build(reader);
         }
-       
+    }
+
+    public static void validateDestinationAddresses(InetAddress[] addresses) throws IOException {
+        if (addresses == null || addresses.length == 0) {
+            throw new IOException("Feed host has no DNS addresses");
+        }
+        for (InetAddress address : addresses) {
+            if (address == null || !isPermittedAddress(address)) {
+                throw new IOException("Feed host resolves to a prohibited address");
+            }
+        }
+    }
+
+    public static DnsResolver pinnedDnsResolver(String host, InetAddress[] addresses) throws IOException {
+        validateDestinationAddresses(addresses);
+        final InetAddress[] pinnedAddresses = addresses.clone();
+        return requestedHost -> {
+            String normalizedHost = requestedHost;
+            if (normalizedHost != null && normalizedHost.startsWith("[") && normalizedHost.endsWith("]")) {
+                normalizedHost = normalizedHost.substring(1, normalizedHost.length() - 1);
+            }
+            if (!host.equalsIgnoreCase(normalizedHost)) {
+                throw new UnknownHostException("No validated addresses for host " + requestedHost);
+            }
+            return pinnedAddresses.clone();
+        };
+    }
+
+    private static boolean isPermittedAddress(InetAddress address) {
+        byte[] bytes = address.getAddress();
+        if (bytes.length == 4) {
+            return isPermittedIpv4(bytes);
+        }
+        if (bytes.length != 16) {
+            return false;
+        }
+
+        boolean ipv4Mapped = true;
+        for (int i = 0; i < 10; i++) {
+            ipv4Mapped &= bytes[i] == 0;
+        }
+        ipv4Mapped &= bytes[10] == (byte) 0xff && bytes[11] == (byte) 0xff;
+        if (ipv4Mapped) {
+            return isPermittedIpv4(Arrays.copyOfRange(bytes, 12, 16));
+        }
+
+        int first = bytes[0] & 0xff;
+        int second = bytes[1] & 0xff;
+        if ((first & 0xe0) != 0x20 || first == 0x20 && second == 0x01 &&
+                ((bytes[2] & 0xff) <= 0x01 || bytes[2] == 0 &&
+                        (bytes[3] == 2 || bytes[3] == 0x20 || bytes[3] == 0x30) ||
+                        bytes[2] == 0x0d && bytes[3] == (byte) 0xb8) ||
+                first == 0x20 && second == 0x02 ||
+                first == 0x3f && (second & 0xf0) == 0xf0) {
+            return false;
+        }
+        return !address.isAnyLocalAddress() && !address.isLoopbackAddress() &&
+                !address.isLinkLocalAddress() && !address.isSiteLocalAddress() &&
+                !address.isMulticastAddress();
+    }
+
+    private static boolean isPermittedIpv4(byte[] bytes) {
+        int first = bytes[0] & 0xff;
+        int second = bytes[1] & 0xff;
+        int third = bytes[2] & 0xff;
+        if (first == 0 || first == 10 || first == 127 || first >= 224 ||
+                first == 100 && second >= 64 && second <= 127 ||
+                first == 169 && second == 254 ||
+                first == 172 && second >= 16 && second <= 31 ||
+                first == 192 && (second == 168 || second == 0 && (third == 0 || third == 2)) ||
+                first == 192 && second == 88 && third == 99 ||
+                first == 198 && (second == 18 || second == 19 || second == 51 && third == 100) ||
+                first == 203 && second == 0 && third == 113) {
+            return false;
+        }
+        return true;
     }
     
 }
