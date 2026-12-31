@@ -18,7 +18,12 @@ package org.apache.roller.planet.business;
 
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
+import org.apache.hc.client5.http.DnsResolver;
 import org.apache.roller.planet.business.fetcher.FeedFetcher;
+import org.apache.roller.planet.business.fetcher.RomeFeedFetcher;
 import org.apache.roller.planet.business.fetcher.FetcherException;
 import org.apache.roller.planet.pojos.Subscription;
 import org.apache.roller.weblogger.TestUtils;
@@ -94,5 +99,55 @@ public class RomeFeedFetcherTest  {
             throw ex;
         }
     }
-    
+
+    @Test
+    public void testDestinationPolicyRejectsIpv4AndIpv6SpecialUseAddresses() throws Exception {
+        InetAddress[] blocked = {
+            address(0, 0, 0, 0), address(10, 1, 2, 3), address(100, 64, 0, 1),
+            address(127, 0, 0, 1), address(169, 254, 1, 1), address(172, 16, 0, 1),
+            address(192, 0, 2, 1), address(192, 168, 1, 1), address(198, 18, 0, 1),
+            address(198, 51, 100, 1), address(203, 0, 113, 1), address(224, 0, 0, 1),
+            address(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            address(0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            address(0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            address(0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            address(0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            address(0x20, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            address(0x3f, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            address(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1)
+        };
+        for (InetAddress address : blocked) {
+            assertThrows(IOException.class,
+                    () -> RomeFeedFetcher.validateDestinationAddresses(new InetAddress[]{address}),
+                    address.getHostAddress());
+        }
+    }
+
+    @Test
+    public void testMixedDnsAnswersAreRejected() throws Exception {
+        InetAddress[] answers = {address(8, 8, 8, 8), address(127, 0, 0, 1)};
+        assertThrows(IOException.class, () -> RomeFeedFetcher.validateDestinationAddresses(answers));
+    }
+
+    @Test
+    public void testDnsResolverReturnsOnlyPinnedValidatedAnswers() throws Exception {
+        InetAddress[] vetted = {address(8, 8, 8, 8),
+            address(0x20, 1, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x60, 0, 0x88)};
+        DnsResolver resolver = RomeFeedFetcher.pinnedDnsResolver("feed.example", vetted);
+
+        InetAddress[] resolved = resolver.resolve("feed.example");
+        assertArrayEquals(vetted, resolved);
+        resolved[0] = address(127, 0, 0, 1);
+        assertArrayEquals(vetted, resolver.resolve("feed.example"));
+        assertThrows(UnknownHostException.class, () -> resolver.resolve("rebound.example"));
+    }
+
+    private InetAddress address(int... bytes) throws Exception {
+        byte[] address = new byte[bytes.length];
+        for (int i = 0; i < bytes.length; i++) {
+            address[i] = (byte) bytes[i];
+        }
+        return InetAddress.getByAddress(address);
+    }
+
 }

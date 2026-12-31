@@ -20,6 +20,8 @@ package org.apache.roller.weblogger.business;
 
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
+import org.apache.roller.planet.business.fetcher.FetcherException;
+import org.apache.roller.planet.business.fetcher.RomeFeedFetcher;
 import org.apache.roller.weblogger.TestUtils;
 import org.apache.roller.weblogger.config.WebloggerConfig;
 import org.apache.roller.weblogger.pojos.User;
@@ -50,6 +52,13 @@ public class UserTest  {
     }
     
     
+    @Test
+    public void testFeedFetcherRejectsLoopbackBeforeConnecting() {
+        RomeFeedFetcher fetcher = new RomeFeedFetcher();
+        assertThrows(FetcherException.class,
+                () -> fetcher.fetchSubscription("http://127.0.0.1:8080/feed"));
+    }
+
     /**
      * Test basic persistence operations ... Create, Update, Delete.
      */
